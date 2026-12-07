@@ -1,0 +1,15 @@
+[Unit]
+Description=Confine Zoom floating overlays to a single X11 workspace
+Documentation=https://github.com/NoelJB/zoom-jail
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=XDG_SESSION_TYPE=x11
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/zoom-jail
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

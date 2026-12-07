@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Confine Zoom floating overlays to a single X11 virtual workspace.
+
+Zoom's Linux client creates floating screen-share toolbars and video thumbnails
+(such as ``as_toolbar``, ``as_preview``, and ``annotate_toolbar``) using X11
+``override_redirect`` flags, causing them to bypass the window manager and
+persist across all virtual workspaces. Using Zoom's built-in hide shortcut
+(Ctrl+Alt+Shift+H) arms a global ``Esc`` listener that conflicts with modal
+editors such as Emacs.
+
+This daemon watches ``_NET_CURRENT_DESKTOP`` via ``xprop -spy`` and uses
+``xdotool`` to unmap visible Zoom floating overlays whenever the active
+workspace differs from Zoom's home workspace, remapping only those specific
+windows when returning.
+
+Behavior:
+    * Auto-detects the workspace holding the main Zoom Meeting/Workplace window,
+      or locks to an explicit 0-based workspace index passed on the CLI.
+    * Survives Zoom crashes and restarts by querying live X11 window IDs on
+      each workspace switch.
+    * Tracks unmapped window IDs in memory, verifies Zoom ownership before
+      remapping to guard against X11 XID reuse, and restores all hidden overlays
+      cleanly on exit (SIGINT / SIGTERM / SIGHUP).
+    * Exits immediately under Wayland sessions, where the compositor enforces
+      per-surface workspace confinement natively.
+
+Dependencies:
+    External X11 CLI tools: ``xprop``, ``xdotool``, and ``wmctrl``.
+
+Usage:
+    zoom-jail [WORKSPACE_INDEX]
+"""
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+
+OVERLAY_NAMES = (
+    "as_toolbar",
+    "as_preview",
+    "annotate_toolbar",
+    "zoom_linux_float_video_window",
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "workspace",
+        nargs="?",
+        default=None,
+        help="Optional 0-based X11 workspace index to lock Zoom overlays to "
+        "(defaults to auto-detecting the workspace of the main Zoom window).",
+    )
+    return parser.parse_args()
+
+
+def check_deps() -> None:
+    if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+        print("Wayland session detected; compositor handles workspace confinement natively.")
+        sys.exit(0)
+    missing = [cmd for cmd in ("xprop", "xdotool", "wmctrl") if not shutil.which(cmd)]
+    if missing:
+        sys.exit(f"Missing required X11 utilities: {', '.join(missing)} (install via apt)")
+
+
+def run_cmd(args: list[str]) -> str:
+    res = subprocess.run(args, capture_output=True, text=True, check=False)
+    return res.stdout
+
+
+def get_current_desktop() -> str | None:
+    out = run_cmd(["xprop", "-root", "_NET_CURRENT_DESKTOP"])
+    match = re.search(r"=\s*(\d+)", out)
+    return match.group(1) if match else None
+
+
+def get_zoom_meeting_desktop() -> str | None:
+    out = run_cmd(["wmctrl", "-lx"])
+    fallback_desktop: str | None = None
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        _, desktop, wm_class, _, title = parts
+        if "zoom" in wm_class.lower() and desktop != "-1":
+            lower_title = title.strip().lower()
+            if lower_title in ("meeting", "zoom meeting"):
+                return desktop
+            if "zoom workplace" in lower_title:
+                fallback_desktop = desktop
+    return fallback_desktop
+
+
+def find_visible_zoom_overlays() -> set[str]:
+    wids: set[str] = set()
+    for name in OVERLAY_NAMES:
+        out = run_cmd(["xdotool", "search", "--onlyvisible", "--name", f"^{name}$"])
+        for line in out.splitlines():
+            wid = line.strip()
+            if wid.isdigit():
+                wids.add(wid)
+    return wids
+
+
+def is_zoom_window(wid: str) -> bool:
+    out = run_cmd(["xprop", "-id", wid, "WM_NAME", "_NET_WM_NAME", "WM_CLASS"])
+    if not out or "BadWindow" in out:
+        return False
+    lower = out.lower()
+    return "zoom" in lower or any(name.lower() in lower for name in OVERLAY_NAMES)
+
+
+def restore_overlays(unmapped_wids: set[str]) -> None:
+    for wid in unmapped_wids:
+        if is_zoom_window(wid):
+            subprocess.run(["xdotool", "windowmap", wid], capture_output=True, check=False)
+    unmapped_wids.clear()
+
+
+def sync_overlays(unmapped_wids: set[str], forced_desktop: str | None = None) -> None:
+    current_ws = get_current_desktop()
+    if current_ws is None:
+        return
+
+    target_ws = forced_desktop if forced_desktop is not None else get_zoom_meeting_desktop()
+    if target_ws is None:
+        return
+
+    if current_ws == target_ws:
+        restore_overlays(unmapped_wids)
+    else:
+        unmapped_wids.intersection_update({wid for wid in unmapped_wids if is_zoom_window(wid)})
+        for wid in find_visible_zoom_overlays():
+            res = subprocess.run(["xdotool", "windowunmap", wid], capture_output=True, check=False)
+            if res.returncode == 0:
+                unmapped_wids.add(wid)
+
+
+def main() -> None:
+    args = parse_args()
+    check_deps()
+
+    def handle_exit(signum: int, _frame: object) -> None:
+        sys.exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, handle_exit)
+
+    unmapped_wids: set[str] = set()
+    sync_overlays(unmapped_wids, args.workspace)
+
+    proc = subprocess.Popen(
+        ["xprop", "-spy", "-root", "_NET_CURRENT_DESKTOP"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if "_NET_CURRENT_DESKTOP" in line:
+                sync_overlays(unmapped_wids, args.workspace)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        restore_overlays(unmapped_wids)
+
+
+if __name__ == "__main__":
+    main()
